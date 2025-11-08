@@ -1,0 +1,325 @@
+// server.js - Enhanced Fastify Server for SushiDelivery MVP
+const fastify = require('fastify')({ logger: true });
+const path = require('path');
+const fs = require('fs');
+const { v4: uuidv4 } = require('uuid');
+fastify.register(require('fastify-multipart'));
+fastify.register(require('@fastify/cors'), { origin: true });
+
+// Serve static frontend
+fastify.register(require('@fastify/static'), {
+  root: path.join(__dirname, 'public'),
+  prefix: '/', // serve all files from public
+});
+
+// In-memory stores (mock)
+const ORDERS = new Map();
+const TASKS = new Map();
+const DRIVERS = new Map();
+const TOURS = new Map();
+const PHOTOS = new Map();
+const CHECKLISTS = new Map();
+
+// Helper
+function nowISO(){ return new Date().toISOString(); }
+
+// Normalize incoming order (basic)
+function normalizeOrder(payload) {
+  const o = payload.order || payload;
+  return {
+    order_id: o.order_id || `ch-${Date.now()}`,
+    channel: o.channel || 'sides',
+    channel_order_id: o.channel_order_id || o.order_id || `ch-${Date.now()}`,
+    customer_name: o.customer_name || null,
+    customer_phone: o.customer_phone || null,
+    delivery_address: o.delivery_address || null,
+    items: o.items || [],
+    requested_time: o.requested_time || null,
+    priority: o.priority || 0
+  };
+}
+
+// Webhook: /webhook/orders (idempotent)
+fastify.post('/webhook/orders', async (request, reply) => {
+  const body = request.body;
+  if (!body) return reply.code(400).send({ error: 'invalid payload' });
+  const normalized = normalizeOrder(body);
+  const channel = body.source || normalized.channel;
+  const channelOrderId = normalized.channel_order_id;
+
+  // idempotency check
+  for (let o of ORDERS.values()){
+    if (o.channel === channel && o.channel_order_id === channelOrderId){
+      return reply.code(409).send({ ok: true, existing_order_id: o.id });
+    }
+  }
+
+  const id = uuidv4();
+  const order = {
+    id,
+    order_id: normalized.order_id,
+    channel,
+    channel_order_id: channelOrderId,
+    customer_name: normalized.customer_name,
+    customer_phone: normalized.customer_phone,
+    delivery_address: normalized.delivery_address,
+    items: normalized.items,
+    requested_time: normalized.requested_time,
+    priority: normalized.priority,
+    state: 'received',
+    created_at: nowISO(),
+    updated_at: nowISO()
+  };
+  ORDERS.set(id, order);
+
+  // create tasks per station
+  const stations = {};
+  (order.items || []).forEach(it => {
+    const s = it.station || 'packing';
+    if (!stations[s]) stations[s] = [];
+    stations[s].push(it);
+  });
+  Object.keys(stations).forEach(station => {
+    const taskId = uuidv4();
+    const task = {
+      id: taskId,
+      order_id: id,
+      station,
+      status: 'pending',
+      claimed_by: null,
+      estimated_time: Math.max(30, stations[station].reduce((a,b)=>a+(b.prep_time||60),0)),
+      created_at: nowISO(),
+      updated_at: nowISO()
+    };
+    TASKS.set(taskId, task);
+  });
+
+  fastify.log.info({event: 'order.created', order_id: id});
+  return reply.send({ ok: true, order_id: id });
+});
+
+// Get orders
+fastify.get('/orders', async (req, reply) => {
+  const { state, station } = req.query;
+  let res = Array.from(ORDERS.values());
+  if (state) res = res.filter(o => o.state === state);
+  if (station) {
+    const orderIdsWithStation = new Set();
+    for (let t of TASKS.values()){
+      if (t.station === station) orderIdsWithStation.add(t.order_id);
+    }
+    res = res.filter(o => orderIdsWithStation.has(o.id));
+  }
+  return reply.send(res);
+});
+
+// Get single order
+fastify.get('/orders/:orderId', async (req, reply) => {
+  const o = ORDERS.get(req.params.orderId);
+  if (!o) return reply.code(404).send({ error: 'not found' });
+  return reply.send(o);
+});
+
+// Change order state
+fastify.post('/orders/:orderId/state', async (req, reply) => {
+  const order = ORDERS.get(req.params.orderId);
+  if (!order) return reply.code(404).send({ error: 'order not found' });
+  const { state, by } = req.body || {};
+  if (!state) return reply.code(400).send({ error: 'missing state' });
+  order.state = state;
+  order.updated_at = nowISO();
+  ORDERS.set(order.id, order);
+  return reply.send({ ok: true, order });
+});
+
+// Tasks endpoints
+fastify.get('/tasks', async (req, reply) => {
+  const { station } = req.query;
+  let res = Array.from(TASKS.values());
+  if (station) res = res.filter(t => t.station === station);
+  // sort by created_at asc
+  res.sort((a,b)=> new Date(a.created_at) - new Date(b.created_at));
+  return reply.send(res);
+});
+
+fastify.post('/tasks/:taskId/claim', async (req, reply) => {
+  const task = TASKS.get(req.params.taskId);
+  if (!task) return reply.code(404).send({ error: 'task not found' });
+  const { user_id } = req.body || {};
+  if (!user_id) return reply.code(400).send({ error: 'missing user_id' });
+  if (task.status !== 'pending') return reply.code(409).send({ error: 'task not pending' });
+  task.status = 'claimed';
+  task.claimed_by = user_id;
+  task.started_at = nowISO();
+  task.updated_at = nowISO();
+  TASKS.set(task.id, task);
+  return reply.send({ ok: true, task });
+});
+
+fastify.post('/tasks/:taskId/status', async (req, reply) => {
+  const task = TASKS.get(req.params.taskId);
+  if (!task) return reply.code(404).send({ error: 'task not found' });
+  const { status, by } = req.body || {};
+  if (!status) return reply.code(400).send({ error: 'missing status' });
+  task.status = status;
+  if (status === 'done') task.finished_at = nowISO();
+  task.updated_at = nowISO();
+  TASKS.set(task.id, task);
+
+  // If all tasks for order done -> mark order ready_for_pack
+  const orderTasks = Array.from(TASKS.values()).filter(t=>t.order_id === task.order_id);
+  const allDone = orderTasks.every(t=>t.status === 'done');
+  if (allDone){
+    const order = ORDERS.get(task.order_id);
+    if (order){
+      order.state = 'ready_for_pack';
+      order.updated_at = nowISO();
+      ORDERS.set(order.id, order);
+    }
+  }
+  return reply.send({ ok: true, task });
+});
+
+// Drivers
+fastify.post('/drivers/:driverId/status', async (req, reply) => {
+  const driverId = req.params.driverId;
+  const body = req.body || {};
+  let drv = DRIVERS.get(driverId);
+  if (!drv){
+    drv = { id: driverId, name: body.name || null, status: body.status || 'available', last_location: body.location || null, created_at: nowISO(), updated_at: nowISO() };
+  } else {
+    drv.status = body.status || drv.status;
+    drv.last_location = body.location || drv.last_location;
+    drv.updated_at = nowISO();
+  }
+  DRIVERS.set(driverId, drv);
+  return reply.send({ ok: true, driver: drv });
+});
+
+fastify.post('/drivers/:driverId/accept_tour', async (req, reply) => {
+  const { tour_id } = req.body || {};
+  if (!tour_id) return reply.code(400).send({ error: 'missing tour_id' });
+  const tour = TOURS.get(tour_id);
+  if (!tour) return reply.code(404).send({ error: 'tour not found' });
+  tour.status = 'dispatched';
+  tour.updated_at = nowISO();
+  TOURS.set(tour_id, tour);
+  return reply.send({ ok: true, tour });
+});
+
+fastify.post('/drivers/:driverId/confirm_delivery', async (req, reply) => {
+  const { order_id, signature_url, photo_url } = req.body || {};
+  if (!order_id) return reply.code(400).send({ error: 'missing order_id' });
+  const order = ORDERS.get(order_id);
+  if (!order) return reply.code(404).send({ error: 'order not found' });
+  order.state = 'delivered';
+  order.updated_at = nowISO();
+  ORDERS.set(order_id, order);
+  return reply.send({ ok: true, order });
+});
+
+// Upload packing photo: multipart
+fastify.post('/orders/:orderId/photo', async (req, reply) => {
+  const orderId = req.params.orderId;
+  const parts = req.multipart();
+  let fileUrl = null;
+  for await (const part of parts) {
+    if (part.file) {
+      const id = uuidv4();
+      // In mock: we do not save file - just return a fake URL
+      fileUrl = `/photos/${id}.jpg`;
+      PHOTOS.set(id, { id, order_id: orderId, url: fileUrl, uploaded_by: part.fields && part.fields.uploaded_by ? part.fields.uploaded_by.value : null, created_at: nowISO() });
+      // If public folder exists, store a tiny placeholder file to simulate
+      try {
+        const placeholderPath = path.join(__dirname, 'public', 'photos');
+        if (!fs.existsSync(placeholderPath)) fs.mkdirSync(placeholderPath, { recursive: true });
+        fs.writeFileSync(path.join(placeholderPath, `${id}.jpg`), 'placeholder');
+      } catch (e) {
+        fastify.log.warn('could not write placeholder photo', e.message);
+      }
+    }
+  }
+  if (!fileUrl) return reply.code(400).send({ error: 'no file uploaded' });
+  // Mark order updated
+  const order = ORDERS.get(orderId);
+  if (order) {
+    order.updated_at = nowISO();
+  }
+  return reply.code(201).send({ photo_id: Array.from(PHOTOS.keys()).pop(), url: fileUrl });
+});
+
+// Checklists
+fastify.post('/checklists', async (req, reply) => {
+  const id = uuidv4();
+  const body = req.body || {};
+  const CL = { id, type: body.type || 'generic', entries: body.entries || {}, done_by: body.done_by || null, created_at: nowISO() };
+  CHECKLISTS.set(id, CL);
+  return reply.code(201).send({ ok: true, checklist: CL });
+});
+
+// Dashboard overview
+fastify.get('/dashboard/overview', async (req, reply) => {
+  const allOrders = Array.from(ORDERS.values());
+  const open_orders = allOrders.filter(o => ['received','in_preparation','ready_for_pack','ready_for_driver'].includes(o.state)).length;
+  const in_production = Array.from(TASKS.values()).filter(t => ['in_progress','claimed'].includes(t.status)).length;
+  const on_the_way = allOrders.filter(o => o.state === 'on_the_way').length;
+  const delivered = allOrders.filter(o => o.state === 'delivered').length;
+  return reply.send({
+    open_orders,
+    in_production,
+    on_the_way,
+    delivered,
+    avg_prep_time_seconds: 300,
+    avg_delivery_time_seconds: 1200
+  });
+});
+
+// Simple auto-dispatch endpoint (create a tour for ready_for_driver orders)
+fastify.post('/dispatch/run', async (req, reply) => {
+  // naive batching: group by zip if available
+  const readyOrders = Array.from(ORDERS.values()).filter(o => o.state === 'ready_for_driver');
+  if (readyOrders.length === 0) return reply.send({ ok: true, created: 0 });
+  // group by zip
+  const groups = {};
+  readyOrders.forEach(o => {
+    const zip = (o.delivery_address && o.delivery_address.zip) || 'nokey';
+    if (!groups[zip]) groups[zip] = [];
+    groups[zip].push(o);
+  });
+  let created = 0;
+  for (const zip in groups) {
+    const orders = groups[zip];
+    // find available driver
+    const avail = Array.from(DRIVERS.values()).find(d=>d.status==='available') || null;
+    const tourId = uuidv4();
+    const tourObj = { id: tourId, driver_id: avail ? avail.id : null, orders: orders.map(o=>({order_id:o.id, eta: new Date(Date.now()+20*60000).toISOString()})), estimated_total_time: 1800, status: 'planned', created_at: nowISO() };
+    TOURS.set(tourId, tourObj);
+    // Mark orders on_the_way if driver assigned
+    if (avail) {
+      orders.forEach(o => { o.state = 'on_the_way'; ORDERS.set(o.id, o); });
+      avail.current_tour_id = tourId;
+      avail.status = 'assigned';
+      DRIVERS.set(avail.id, avail);
+    }
+    created++;
+  }
+  return reply.send({ ok: true, created });
+});
+
+// Simple index route
+fastify.get('/api', async (req, reply) => {
+  return reply.send({ message: 'Hello from sushi_delivery_mvp!' });
+});
+
+// Start server
+const PORT = process.env.PORT || 3000;
+const start = async () => {
+  try {
+    await fastify.listen({ port: Number(PORT), host: '0.0.0.0' });
+    fastify.log.info('Server running on port ' + PORT);
+  } catch (err) {
+    fastify.log.error(err);
+    process.exit(1);
+  }
+};
+start();

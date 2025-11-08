@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8">
+    <title>Sushi Delivery Dashboard</title>
+    <style>
+      body { font-family: Arial, sans-serif; background:#f9f9f9; margin:0; padding:20px; }
+      h1 { color:#d84c4c; }
+      pre { background:#fff; padding:1em; border-radius:8px; box-shadow:0 2px 6px rgba(0,0,0,0.1);}
+    </style>
+  </head>
+  <body>
+    <h1>🍣 Sushi Delivery Dashboard</h1>
+    <p>Beispiel-API-Antwort:</p>
+    <pre id="output">Lade …</pre>
+    <script>
+      fetch('/orders').then(r=>r.json()).then(j=>{
+        document.getElementById('output').textContent = JSON.stringify(j,null,2);
+      });
+    </script>
+  </body>
+</html>
